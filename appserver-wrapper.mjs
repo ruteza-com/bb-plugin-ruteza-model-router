@@ -1,0 +1,11 @@
+import {spawn} from 'node:child_process';
+const args=process.argv.slice(2),target=process.env.RUTEZA_BB_MAIN_PROXY,thread=process.env.RUTEZA_BB_MAIN_THREAD;
+if(!target||!thread||!/^thr_[A-Za-z0-9_-]+$/.test(thread))throw Error('Missing local BB proxy scope');
+const url=new URL(target);if(!['127.0.0.1','[::1]','localhost'].includes(url.hostname))throw Error('BB proxy must be loopback');
+if(!args.some(arg=>arg.startsWith('model_providers.bb-account-pool.base_url=')))throw Error('Штатный пул BB не назначен.');
+const patched=args.map(arg=>arg.startsWith('model_providers.bb-account-pool.base_url=')?'model_providers.bb-account-pool.base_url='+JSON.stringify(url.href.replace(/\/$/,'')):arg);
+patched.push('-c','model_providers.bb-account-pool.http_headers.Origin='+JSON.stringify(url.origin),'-c','model_providers.bb-account-pool.http_headers.x-ruteza-bb-thread='+JSON.stringify(thread));
+const child=spawn(process.env.RUTEZA_BB_CODEX_COMMAND||'codex',patched,{stdio:'inherit',env:process.env});
+for(const signal of ['SIGINT','SIGTERM','SIGHUP'])process.on(signal,()=>child.kill(signal));
+child.on('error',()=>{process.stderr.write('Не удалось запустить штатный движок Codex.\n');process.exitCode=1;});
+child.on('exit',(code,signal)=>{process.exitCode=code??(signal?1:0);});

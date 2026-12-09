@@ -1,0 +1,10 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {bindAudits,inputHash,type RequestEvent} from '../audit';
+import type {Audit} from '../contract';
+const audit:Audit={at:1000,providerId:'codex',decision:{model:'sol',reasoningLevel:'low',serviceTier:'default',modelAuto:true,effortAuto:true,reason:'semantic'},inputHash:inputHash('Current task'),execution:{model:'sol',reasoningLevel:'low',serviceTier:'default'},status:'Принято BB'};
+const event=(id:string,at:number,text='Current task'):RequestEvent=>({createdAt:at,data:{requestId:id,execution:{model:'sol',reasoningLevel:'low',serviceTier:'default'},input:[{type:'text',text}]}});
+test('запись привязывается к точному запросу, а не к последнему ответу чата',()=>assert.equal(bindAudits([audit],[event('own',1100),event('foreign',20000)])[0].requestId,'own'));
+test('другое содержимое не получает подпись старого решения',()=>assert.equal(bindAudits([audit],[event('other',1100,'Another task')])[0].requestId,undefined));
+test('несовпадающие параметры и старые события не привязываются',()=>{const wrong=event('wrong',1100);wrong.data.execution.serviceTier='fast';assert.equal(bindAudits([audit],[event('old',900),wrong])[0].requestId,undefined);});
+test('один запрос не присваивается двум решениям',()=>{const result=bindAudits([audit,{...audit,at:1050}],[event('one',1100),event('two',1200)]);assert.deepEqual(result.map(r=>r.requestId),['one','two']);});

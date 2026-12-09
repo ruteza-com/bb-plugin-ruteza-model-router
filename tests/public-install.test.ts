@@ -14,5 +14,5 @@ test('новая установка не читает машинный дост�
  register(bb);assert.equal(descriptors.allowLocalPoolAccess.default,false);
  const job=handlers.routeStart({threadId:null,projectId:null,environmentId:null,providerId:'codex',text:'Привет',preferences:initial,attachments:[]});
  let state=job;for(let i=0;i<50&&state.status==='working';i++){await new Promise(r=>setImmediate(r));state=handlers.routeStatus({id:job.id});}
- assert.equal(state.status,'error');assert.match(state.error,/разрешите доступ/i);assert.equal(protectedReads,0);assert.equal(state.decision,null);
+ assert.equal(state.status,'error');assert.match(state.error,/Разрешить умный выбор/i);assert.equal(protectedReads,0);assert.equal(state.decision,null);
 });

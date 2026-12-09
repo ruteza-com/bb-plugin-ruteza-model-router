@@ -10,6 +10,7 @@ import {manualDecision} from './semantic';
 import {formatUsage,usageForTurn,type UsageReport} from './usage';
 import './style.css';
 import {PluginInfo} from './info';
+import {installVoiceRouting} from './voice-routing';
 
 type Panel='provider'|'model'|'effort'|'speed';
 const titles={provider:'Провайдер',model:'Модель',effort:'Глубина рассуждений',speed:'Скорость работы'};
@@ -34,6 +35,7 @@ function Controls(){
  const [pendingText,setPendingText]=useState('');
  const menuRoot=useRef<HTMLElement>(null);
  const [menuPosition,setMenuPosition]=useState<CSSProperties>({visibility:'hidden'});
+ const voicePending=useRef(false);
  const routeJob=useRef<string|null>(null),cancelled=useRef(false),mounted=useRef(true),sending=useRef(false);
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;cancelled.current=true;if(routeJob.current)void rpc.call('routeCancel',{id:routeJob.current}).catch(()=>{});};},[rpc]);
  async function cancelRoute(){cancelled.current=true;setStage('Отменяю оценку…');if(routeJob.current)await rpc.call('routeCancel',{id:routeJob.current}).catch(()=>{});}
@@ -67,7 +69,7 @@ function Controls(){
  },[panel,composer.key,sdk]);
  async function change(next:Preferences){setPreview('');setPrefs(next);setPanel(null);setNotice('');try{await rpc.call('setPreferences',{key,value:next});}catch{setError('Не удалось сохранить выбор. Повторите изменение.');}}
  async function applyAndSend(options?:Parameters<PluginComposerApi['submit']>[0]){
-  let cur=latest.current;if(sending.current)return;
+  let cur=latest.current;if(sending.current||voicePending.current)return;
   if(cur.composer.isEmpty)return;
   if(cur.composer.isSubmittingBlocked&&cur.loaded&&!cur.loading){setError(cur.composer.submittingBlockedReason??'Отправка пока недоступна.');return;}
   sending.current=true;cancelled.current=false;setBusy(true);setError('');setStage(cur.prefs.model!=='auto'&&cur.prefs.effort!=='auto'?'Отправляю…':'Выбираю модель…');setPanel(null);setPendingText(cur.composer.text);
@@ -115,6 +117,10 @@ function Controls(){
  }
  const sendRef=useRef(applyAndSend);sendRef.current=applyAndSend;
  useEffect(()=>{
+  if(!ready)return;const box=composerBox(feedbackRoot.current);if(!box)return;
+  return installVoiceRouting(box,{snapshot:()=>({key:latest.current.composer.key,text:latest.current.composer.text,blocked:latest.current.composer.isSubmittingBlocked}),pending:(active)=>{voicePending.current=active;setBusy(active);setStage(active?'Расшифровываю запись…':'');},send:()=>sendRef.current(),error:setError,cancelled:()=>cancelled.current,start:()=>{cancelled.current=false;}});
+ },[ready,composer.key]);
+ useEffect(()=>{
   if(!ready||!feedbackRoot.current)return;
   const box=composerBox(feedbackRoot.current);if(!box){setError('Эта версия поля ввода BB не поддерживается. Используйте штатное меню.');return;}
   let touched:HTMLElement[]=[];
@@ -122,7 +128,7 @@ function Controls(){
   const observer=new MutationObserver(hideNative);observer.observe(box,{childList:true,subtree:true});
   let intercepting=false;
   const send=(ev:Event)=>{ev.preventDefault();ev.stopImmediatePropagation();if(intercepting)return;intercepting=true;void sendRef.current().finally(()=>{intercepting=false;});};
-  const click=(ev:Event)=>{const target=ev.target instanceof Element?ev.target:null;const submit=target?.closest('[data-promptbox-submit-action]');if(submit&&box.contains(submit)&&!(submit as HTMLButtonElement).disabled)send(ev);};
+  const click=(ev:Event)=>{const target=ev.target instanceof Element?ev.target:null;const submit=target?.closest('[data-promptbox-submit-action]');if(submit&&box.contains(submit)&&!(submit as HTMLButtonElement).disabled&&!/start voice|начать голос|stop run|остановить|прервать/i.test(submit.getAttribute('aria-label')??''))send(ev);};
   const enter=(ev:KeyboardEvent)=>{if(ev.key!=='Enter'||ev.shiftKey||ev.altKey||ev.ctrlKey||ev.metaKey||ev.isComposing||ev.repeat)return;const target=ev.target instanceof Element?ev.target:null;if(sending.current&&target?.closest('[contenteditable],textarea')){ev.preventDefault();ev.stopImmediatePropagation();return;}if(!target?.closest('[contenteditable=true],textarea')||root.current?.contains(target))return;if(box.querySelector('[data-promptbox-typeahead-menu]')||document.querySelector('[data-promptbox-typeahead-menu]'))return;if(composer.isEmpty)return;send(ev);};
   const form=(ev:Event)=>{if(box.contains(ev.target as Node)||ev.target===box)send(ev);};
   box.addEventListener('click',click,true);box.addEventListener('keydown',enter,true);box.addEventListener('submit',form,true);
@@ -149,6 +155,7 @@ function Controls(){
   doc.addEventListener('pointerdown',outside,true);doc.addEventListener('keydown',escape);
   return()=>{doc.removeEventListener('pointerdown',outside,true);doc.removeEventListener('keydown',escape);};
  },[panel]);
+ async function enableSmartAccess(){setBusy(true);setError('');try{await sdk.plugins.updateSettings({pluginId:'ruteza-auto-model',values:{allowLocalPoolAccess:true}});setNotice('Умный выбор готов. Отправьте запрос — модель будет выбрана по его тексту и контексту.');}catch(e){setError('Не удалось включить умный выбор: '+String((e as Error).message));}finally{setBusy(false);}}
  async function setEnabled(enabled:boolean){setPanel(null);setBusy(true);try{
   if(!enabled&&prefs.model!=='auto'){
    const model=models.find(m=>m.id===prefs.model||m.model===prefs.model);
@@ -159,7 +166,7 @@ function Controls(){
  const needsPoolConsent=ready&&values?.smartRouting!==false&&values?.allowLocalPoolAccess!==true&&(prefs.model==='auto'||prefs.effort==='auto');
  const feedback=<div ref={feedbackRoot} className="rz-auto-feedback" style={{display:busy||error||notice||needsPoolConsent?'block':'none'}}>
   {busy?<div className="rz-auto-pending" role="status" aria-live="polite"><div><span className="rz-auto-progress" aria-hidden="true"/><span>{stage}</span><button type="button" onClick={()=>void cancelRoute()}>Отмена</button></div><p>{pendingText}</p></div>:(error||notice)&&<div className="rz-auto-send-error" role={error?'alert':'status'}>{error||notice}</div>}
-  {!busy&&!error&&!notice&&needsPoolConsent&&<div className="rz-auto-setup" role="status">Для умного выбора разрешите доступ к локальному пулу в настройках Ruteza Model Router.</div>}
+  {!busy&&needsPoolConsent&&<div className="rz-auto-setup" role="status"><strong>Включить умный выбор?</strong><p>Модель оценит ваш запрос и контекст чата через подключённые аккаунты BB. Оценка расходует их лимиты. Доступ используется только на этом сервере BB, без копирования токенов входа.</p><div className="rz-auto-setup-actions"><button type="button" onClick={()=>void enableSmartAccess()}>Разрешить умный выбор</button><button type="button" onClick={()=>void setEnabled(false)}>Выбирать вручную</button></div></div>}
  </div>;
  if(!composer.selection)return feedback;
  if(!ready)return <>{feedback}{actionTarget&&createPortal(<div ref={root} className="rz-auto rz-auto-off-state"><button type="button" className="rz-auto-enable" disabled={busy} onClick={()=>void setEnabled(true)}>Включить автовыбор</button></div>,actionTarget)}</>;
@@ -171,7 +178,7 @@ function Controls(){
  const chooseProvider=async(id:string)=>{setPanel(null);if(id===providerId)return;setBusy(true);try{const result=await composer.setSelection({providerId:id});if(result.providerId!==id)throw Error('Этот провайдер недоступен. Настройте его в BB.');}catch(e){setError(String((e as Error).message));}finally{setBusy(false);}};
  function modelChange(value:string){let next={...prefs,model:value};const m=models.find(m=>m.id===value);if(m&&!tiers(m).includes(next.speed)){next.speed='default';setNotice('У этой модели нет выбранного ускорения. Установлена обычная скорость.');}void change(next);}
 
- return <>{feedback}{actionTarget&&createPortal(<div ref={root} className="rz-auto" translate="no" data-ruteza-auto="0.3.0">
+ return <>{feedback}{actionTarget&&createPortal(<div ref={root} className="rz-auto" translate="no" data-ruteza-auto="0.3.1">
   <div className="rz-auto-controls" aria-label="Выбор модели Рутезы">
    {(['provider','model','effort','speed'] as const).map(p=><button type="button" key={p} data-rz-panel={p} aria-label={'Выбрать '+({provider:'провайдера',model:'модель',effort:'рассуждения',speed:'скорость'}[p])} aria-expanded={panel===p} disabled={busy} onClick={()=>open(p)}>{p==='speed'&&<Icon name="Gauge" className="rz-auto-icon"/>}<span className="rz-auto-label">{p==='model'?'Модель':p==='effort'?'Рассуждения':p==='speed'?'Скорость':null}</span><span>{p==='provider'?(provider?.displayName??providerId):p==='model'?(prefs.model==='auto'?'Авто':short(selected?.displayName??prefs.model)):p==='effort'?(effortNames[prefs.effort]??prefs.effort):(speedNames[prefs.speed]??prefs.speed)}</span><Icon name="ChevronDown" className="rz-auto-chevron"/></button>)}
   </div>

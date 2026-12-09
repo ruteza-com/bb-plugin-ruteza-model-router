@@ -1,5 +1,5 @@
 export interface Model {
- id:string; model:string; displayName:string;
+ id:string; model:string; displayName:string; description?:string;
  supportedReasoningEfforts:readonly {reasoningEffort:string;description?:string}[];
  supportedServiceTiers?:readonly {id:string;label?:string;description?:string}[];
  isDefault?:boolean; defaultReasoningEffort?:string;

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-ruteza-auto-model",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "license": "MIT",
   "author": {
@@ -14,7 +14,7 @@
   },
   "bb": {
     "name": "Ruteza Model Router",
-    "description": "Умный выбор модели и глубины рассуждений в BB через подключённые аккаунты Codex. Ручной выбор, скорость и расход токенов — рядом.",
+    "description": "Рутеза: умный роутер моделей и глубины рассуждений для BB через аккаунты Codex. Автовыбор, ручные настройки, скорость и расход токенов — рядом.",
     "branding": {
       "icon": "SlidersHorizontal"
     },

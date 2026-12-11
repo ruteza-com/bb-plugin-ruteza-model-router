@@ -1,6 +1,6 @@
 import {ModelNotice} from './model-notice';
 import {createPortal} from 'react-dom';
-import {useEffect,useLayoutEffect,useRef,useState,type CSSProperties} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore,type CSSProperties} from 'react';
 import {UrlLink,definePluginApp,useComposer,useSdk,useRpc,useSettings,experimental_useProviders,experimental_Icon as Icon} from '@get-bb/plugin-sdk/app';
 import type {ComposerSelection,PluginComposerApi,ExperimentalMessageMetadataProps} from '@get-bb/plugin-sdk/app';
 import {contract} from './contract';
@@ -11,6 +11,7 @@ import {formatUsage,usageForTurn,type UsageReport} from './usage';
 import './style.css';
 import {PluginInfo} from './info';
 import {installVoiceRouting} from './voice-routing';
+import {clearAcceptedDraft,draftInput,runThreadSend,sendState,subscribeToSends} from './thread-send';
 
 type Panel='provider'|'model'|'effort'|'speed';
 const titles={provider:'Провайдер',model:'Модель',effort:'Глубина рассуждений',speed:'Скорость работы'};
@@ -27,6 +28,10 @@ function composerBox(node:HTMLElement|null):HTMLElement|null{
 }
 function ActionMount(){return <div data-ruteza-action-mount="true" style={{minWidth:0,maxWidth:"100%"}}/>;}
 function Controls(){
+ const composer=useComposer();
+ return <ControlsForComposer key={composer.key}/>;
+}
+function ControlsForComposer(){
  const composer=useComposer(),sdk=useSdk(),rpc=useRpc<typeof contract>(),{values}=useSettings(),directory=experimental_useProviders();
  const [prefs,setPrefs]=useState<Preferences>(initial),[loaded,setLoaded]=useState(false),[models,setModels]=useState<Model[]>([]),[loading,setLoading]=useState(true),[error,setError]=useState(''),[notice,setNotice]=useState(''),[panel,setPanel]=useState<Panel|null>(null),[busy,setBusy]=useState(false),[preview,setPreview]=useState(''),[stage,setStage]=useState('');
  const [readyProviders,setReadyProviders]=useState<string[]|null>(null);
@@ -36,6 +41,16 @@ function Controls(){
  const menuRoot=useRef<HTMLElement>(null);
  const [menuPosition,setMenuPosition]=useState<CSSProperties>({visibility:'hidden'});
  const voicePending=useRef(false);
+ const threadSend=useSyncExternalStore(subscribeToSends,()=>sendState(composer.key));
+ const background=threadSend&&'pending' in threadSend?threadSend.pending:null;
+ const feedbackError=threadSend&&'error' in threadSend?threadSend.error:error;
+ const isBusy=busy||background!==null;
+ useLayoutEffect(()=>{
+  if(!background)return;
+  composer.setInputLock(true);
+  composer.setTextEffect({className:'rz-auto-draft-pending'});
+  return()=>{composer.setInputLock(false);composer.setTextEffect(null);};
+ },[composer,background!==null]);
  const routeJob=useRef<string|null>(null),cancelled=useRef(false),mounted=useRef(true),sending=useRef(false);
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;cancelled.current=true;if(routeJob.current)void rpc.call('routeCancel',{id:routeJob.current}).catch(()=>{});};},[rpc]);
  async function cancelRoute(){cancelled.current=true;setStage('Отменяю оценку…');if(routeJob.current)await rpc.call('routeCancel',{id:routeJob.current}).catch(()=>{});}
@@ -69,9 +84,62 @@ function Controls(){
  },[panel,composer.key,sdk]);
  async function change(next:Preferences){setPreview('');setPrefs(next);setPanel(null);setNotice('');try{await rpc.call('setPreferences',{key,value:next});}catch{setError('Не удалось сохранить выбор. Повторите изменение.');}}
  async function applyAndSend(options?:Parameters<PluginComposerApi['submit']>[0]){
-  let cur=latest.current;if(sending.current||voicePending.current)return;
+  let cur=latest.current;const existing=sendState(cur.composer.key);if(sending.current||voicePending.current||(existing&&'pending' in existing))return;
   if(cur.composer.isEmpty)return;
   if(cur.composer.isSubmittingBlocked&&cur.loaded&&!cur.loading){setError(cur.composer.submittingBlockedReason??'Отправка пока недоступна.');return;}
+  const origin=cur.composer;
+  const scope=origin.scope;
+  const initialSelection=origin.selection;
+  if(scope.kind==='thread'&&initialSelection?.providerId==='codex'&&(!cur.loaded||cur.prefs.model==='auto'||cur.prefs.effort==='auto')){
+   const draft=origin.draft,draftSnapshot=JSON.stringify(draft);
+   const selectionSnapshot=JSON.stringify(initialSelection);
+   const prefKey=origin.key+'|codex';
+   setPanel(null);setError('');setNotice('');
+   await runThreadSend(origin.key,draft.text,async({signal,progress,committing})=>{
+    const thread=await sdk.threads.get({threadId:scope.threadId,signal});
+    if(thread.providerId!=='codex'){
+     signal.throwIfAborted();
+     if(!mounted.current||JSON.stringify(origin.draft)!==draftSnapshot)throw Error('Для смены провайдера откройте исходный чат. Черновик сохранён.');
+     committing();
+     await sendInComposer(options);
+     return;
+    }
+    const prefs=cur.loaded?cur.prefs:await rpc.call('getPreferences',{key:prefKey});
+    let decision:Decision;
+    if(prefs.model!=='auto'&&prefs.effort!=='auto'){
+     const catalog=await sdk.providers.models({providerId:'codex',...(scope.environmentId?{environmentId:scope.environmentId}:{projectId:scope.projectId}),signal});
+     if(catalog.modelLoadError)throw Error('Не удалось получить каталог Codex. Черновик сохранён.');
+     decision=manualDecision(catalog.models as Model[],prefs);
+    }else{
+     signal.throwIfAborted();
+     let state=await rpc.call('routeStart',{composerKey:origin.key,threadId:scope.threadId,projectId:scope.projectId,environmentId:scope.environmentId,providerId:'codex',text:draft.text,preferences:prefs,attachments:draft.attachments.map(a=>({name:a.name,image:a.type==='localImage'}))});
+     try{
+      while(state.status==='working'){
+       signal.throwIfAborted();
+       progress(state.stage);
+       await new Promise(resolve=>setTimeout(resolve,150));
+       state=await rpc.call('routeStatus',{id:state.id});
+      }
+      signal.throwIfAborted();
+      if(state.status!=='done'||!state.decision)throw Error(state.error??'Оценка не завершена. Черновик сохранён.');
+      decision=state.decision;
+     }finally{
+      if(state.status==='working')await rpc.call('routeCancel',{id:state.id}).catch(()=>{});
+     }
+    }
+    if(JSON.stringify(origin.draft)!==draftSnapshot||JSON.stringify(origin.selection)!==selectionSnapshot)throw Error('Черновик или настройки исходного чата изменились. Запрос не отправлен.');
+    committing();
+    await rpc.call('sendRouted',{threadId:scope.threadId,decision,input:draftInput(draft),...(initialSelection.permissionMode===undefined?{}:{permissionMode:initialSelection.permissionMode}),...(options?.sendAt===undefined?{}:{sendAt:options.sendAt})});
+    try{clearAcceptedDraft(origin,draftSnapshot);}catch{
+     throw Error('BB принял запрос. Проверьте отправленное сообщение перед повторной отправкой черновика.');
+    }
+   });
+   return;
+  }
+  await sendInComposer(options);
+ }
+ async function sendInComposer(options?:Parameters<PluginComposerApi['submit']>[0]){
+  let cur=latest.current;
   sending.current=true;cancelled.current=false;setBusy(true);setError('');setStage(cur.prefs.model!=='auto'&&cur.prefs.effort!=='auto'?'Отправляю…':'Выбираю модель…');setPanel(null);setPendingText(cur.composer.text);
   cur.composer.setInputLock(true);cur.composer.setTextEffect({className:'rz-auto-draft-pending'});
   try{
@@ -164,12 +232,14 @@ function Controls(){
   await sdk.plugins.updateSettings({pluginId:'ruteza-auto-model',values:{enabled}});
  }catch(e){setError('Не удалось изменить режим: '+String((e as Error).message));}finally{setBusy(false);}}
  const needsPoolConsent=ready&&values?.smartRouting!==false&&values?.allowLocalPoolAccess!==true&&(prefs.model==='auto'||prefs.effort==='auto');
- const feedback=<div ref={feedbackRoot} className="rz-auto-feedback" style={{display:busy||error||notice||needsPoolConsent?'block':'none'}}>
-  {busy?<div className="rz-auto-pending" role="status" aria-live="polite"><div><span className="rz-auto-progress" aria-hidden="true"/><span>{stage}</span><button type="button" onClick={()=>void cancelRoute()}>Отмена</button></div><p>{pendingText}</p></div>:(error||notice)&&<div className="rz-auto-send-error" role={error?'alert':'status'}>{error||notice}</div>}
-  {!busy&&needsPoolConsent&&<div className="rz-auto-setup" role="status"><strong>Включить умный выбор?</strong><p>Модель оценит ваш запрос и контекст чата через подключённые аккаунты BB. Оценка расходует их лимиты. Доступ используется только на этом сервере BB, без копирования токенов входа.</p><div className="rz-auto-setup-actions"><button type="button" onClick={()=>void enableSmartAccess()}>Разрешить умный выбор</button><button type="button" onClick={()=>void setEnabled(false)}>Выбирать вручную</button></div></div>}
+ const feedback=<div ref={feedbackRoot} className="rz-auto-feedback" style={{display:isBusy||feedbackError||notice||needsPoolConsent?'block':'none'}}>
+  {isBusy?<div className="rz-auto-pending" role="status" aria-live="polite"><div><span className="rz-auto-progress" aria-hidden="true"/><span>{background?.stage??stage}</span>{background
+   ?background.cancel&&<button type="button" onClick={background.cancel}>Отмена</button>
+   :<button type="button" onClick={()=>void cancelRoute()}>Отмена</button>}</div><p>{background?.text??pendingText}</p></div>:(feedbackError||notice)&&<div className="rz-auto-send-error" role={feedbackError?'alert':'status'}>{feedbackError||notice}</div>}
+  {!isBusy&&needsPoolConsent&&<div className="rz-auto-setup" role="status"><strong>Включить умный выбор?</strong><p>Модель оценит ваш запрос и контекст чата через подключённые аккаунты BB. Оценка расходует их лимиты. Доступ используется только на этом сервере BB, без копирования токенов входа.</p><div className="rz-auto-setup-actions"><button type="button" onClick={()=>void enableSmartAccess()}>Разрешить умный выбор</button><button type="button" onClick={()=>void setEnabled(false)}>Выбирать вручную</button></div></div>}
  </div>;
  if(!composer.selection)return feedback;
- if(!ready)return <>{feedback}{actionTarget&&createPortal(<div ref={root} className="rz-auto rz-auto-off-state"><button type="button" className="rz-auto-enable" disabled={busy} onClick={()=>void setEnabled(true)}>Включить автовыбор</button></div>,actionTarget)}</>;
+ if(!ready)return <>{feedback}{actionTarget&&createPortal(<div ref={root} className="rz-auto rz-auto-off-state"><button type="button" className="rz-auto-enable" disabled={isBusy} onClick={()=>void setEnabled(true)}>Включить автовыбор</button></div>,actionTarget)}</>;
  const selected=models.find(m=>m.id===prefs.model||m.model===prefs.model);
  const effortOptions=selected?.supportedReasoningEfforts??Array.from(new Map(models.flatMap(m=>m.supportedReasoningEfforts).map(e=>[e.reasoningEffort,e])).values());
  const speedOptions=selected?tiers(selected):Array.from(new Set(models.flatMap(tiers)));
@@ -180,7 +250,7 @@ function Controls(){
 
  return <>{feedback}{actionTarget&&createPortal(<div ref={root} className="rz-auto" translate="no" data-ruteza-auto="0.3.1">
   <div className="rz-auto-controls" aria-label="Выбор модели Рутезы">
-   {(['provider','model','effort','speed'] as const).map(p=><button type="button" key={p} data-rz-panel={p} aria-label={'Выбрать '+({provider:'провайдера',model:'модель',effort:'рассуждения',speed:'скорость'}[p])} aria-expanded={panel===p} disabled={busy} onClick={()=>open(p)}>{p==='speed'&&<Icon name="Gauge" className="rz-auto-icon"/>}<span className="rz-auto-label">{p==='model'?'Модель':p==='effort'?'Рассуждения':p==='speed'?'Скорость':null}</span><span>{p==='provider'?(provider?.displayName??providerId):p==='model'?(prefs.model==='auto'?'Авто':short(selected?.displayName??prefs.model)):p==='effort'?(effortNames[prefs.effort]??prefs.effort):(speedNames[prefs.speed]??prefs.speed)}</span><Icon name="ChevronDown" className="rz-auto-chevron"/></button>)}
+   {(['provider','model','effort','speed'] as const).map(p=><button type="button" key={p} data-rz-panel={p} aria-label={'Выбрать '+({provider:'провайдера',model:'модель',effort:'рассуждения',speed:'скорость'}[p])} aria-expanded={panel===p} disabled={isBusy} onClick={()=>open(p)}>{p==='speed'&&<Icon name="Gauge" className="rz-auto-icon"/>}<span className="rz-auto-label">{p==='model'?'Модель':p==='effort'?'Рассуждения':p==='speed'?'Скорость':null}</span><span>{p==='provider'?(provider?.displayName??providerId):p==='model'?(prefs.model==='auto'?'Авто':short(selected?.displayName??prefs.model)):p==='effort'?(effortNames[prefs.effort]??prefs.effort):(speedNames[prefs.speed]??prefs.speed)}</span><Icon name="ChevronDown" className="rz-auto-chevron"/></button>)}
   </div>
   {panel&&root.current&&createPortal(<section key={panel} ref={menuRoot} className="rz-auto-menu" translate="no" style={menuPosition} aria-label={titles[panel]}><header><strong>{titles[panel]}</strong><span>{panel==='provider'?'Вручную':provider?.displayName}</span></header><div className="rz-auto-list">
    {panel==='provider'&&readyProviders===null&&<p className="rz-auto-status">Проверяю подключения…</p>}

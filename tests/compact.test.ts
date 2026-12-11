@@ -7,3 +7,13 @@ test('расход извлекается из одного завершённо
 test('дробление SSE по произвольным границам не повреждает JSON',async()=>{const data='event: response.completed\r\ndata: '+JSON.stringify(completed)+'\r\n\r\n';const bytes=new TextEncoder().encode(data);const response=new Response(new ReadableStream({start(c){for(let i=0;i<bytes.length;i+=7)c.enqueue(bytes.slice(i,i+7));c.close();}}));const r=await readCompactResponse(response,new AbortController().signal);assert.equal(r.output,'{"model":"sol"}');});
 test('вызовы инструментов, неполное завершение и HTTP-ошибки отклоняются',async()=>{assert.throws(()=>completedResult({...completed,response:{...completed.response,output:[{type:'function_call'}]}}));await assert.rejects(readCompactResponse(new Response('data: {"type":"response.incomplete"}\n\n'),new AbortController().signal));await assert.rejects(readCompactResponse(new Response('secret-like provider body',{status:401}),new AbortController().signal),e=>String(e).includes('401')&&!String(e).includes('secret-like'));});
 test('нет показателей — неизвестно, а не ноль',()=>assert.equal(responseUsage(undefined).coverage,'unavailable'));
+
+
+test('evaluator uses the enabled Ruteza project pool and does not fall back on failure',async()=>{
+ const {machinePoolAccess}=await import('../compact');let input:unknown;
+ const bb={server:{loopbackBaseUrl:'http://127.0.0.1:38886'},sdk:{plugins:{list:async()=>({plugins:[{id:'ruteza-account-router',enabled:true}]}),callRpc:async(args:any)=>{input=args.input;return {url:'http://127.0.0.1:38886/api/v1/plugins/ruteza-account-router/http/v1/responses',token:'per-chat-demo'};}}}} as any;
+ const scope={threadId:'thr_example',projectId:'proj_example'};
+ assert.equal((await machinePoolAccess(bb,scope)).token,'per-chat-demo');assert.deepEqual(input,scope);
+ bb.sdk.plugins.callRpc=async()=>{throw Error('Pool paused');};await assert.rejects(machinePoolAccess(bb,scope),/Pool paused/);
+ bb.sdk.plugins.callRpc=async()=>({url:'https://outside.invalid',token:'demo'});await assert.rejects(machinePoolAccess(bb,scope),/маршрут/);
+});

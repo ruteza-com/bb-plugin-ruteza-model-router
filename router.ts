@@ -8,7 +8,7 @@ import {rulesDecision} from './rules';
 import {compactEvaluate} from './compact';
 type TimelineRow={kind:string;id?:string;role?:'user'|'assistant';text?:string;sourceSeqEnd?:number;children?:TimelineRow[]|null};
 type Job={state:RouteState;abort:AbortController;finishedAt?:number;done?:Promise<void>};
-type Evaluator=(bb:BbPluginApi,prompt:string,model:string,effort:string,affinity:string,signal:AbortSignal)=>Promise<{output:string;usage:UsageReport}>;
+type Evaluator=(bb:BbPluginApi,prompt:string,model:string,effort:string,affinity:string,signal:AbortSignal,scope?:{threadId:string|null;projectId:string|null})=>Promise<{output:string;usage:UsageReport}>;
 function conversations(rows:readonly TimelineRow[]):ContextMessage[]{return rows.flatMap(r=>r.kind==='conversation'&&r.id&&r.role&&typeof r.text==='string'&&typeof r.sourceSeqEnd==='number'?[{id:r.id,role:r.role,text:r.text,seq:r.sourceSeqEnd}]:r.kind==='turn'&&r.children?conversations(r.children):[]);}
 export function createRouter(bb:BbPluginApi,routerModel:()=>Promise<string>,smart:()=>Promise<boolean>=async()=>true,evaluate:Evaluator=compactEvaluate){
  const jobs=new Map<string,Job>(),lifecycle=new AbortController();
@@ -40,7 +40,7 @@ export function createRouter(bb:BbPluginApi,routerModel:()=>Promise<string>,smar
    const fingerprint=createHash('sha256').update(JSON.stringify([key,prompt,evaluator.model,effort])).digest('hex'),hit=cache.get(fingerprint);
    if(hit&&Date.now()-hit.at<120000){job.state={...job.state,status:'done',stage:'Использую проверенный выбор для того же запроса и контекста',decision:{...hit.decision,elapsedMs:Date.now()-began,cached:true,routingUsage:noUsage(),preparationUsage:noUsage()}};return;}
    job.state.stage='Модель оценивает задачу и контекст…';
-   const result=await evaluate(bb,prompt,evaluator.model,effort,key,signal);
+   const result=await evaluate(bb,prompt,evaluator.model,effort,key,signal,{threadId:input.threadId??null,projectId:projectId??null});
    if(signal.aborted)throw Error('Оценка отменена.');
    const decision={...validateRoutingReply(result.output,models,input.preferences),routerModel:evaluator.model,contextMessages:context.messages.length,contextTruncated:context.truncated||input.text.length>18000,elapsedMs:Date.now()-began,cached:false,routingUsage:result.usage,preparationUsage:noUsage()};
    cache.set(fingerprint,{at:Date.now(),decision});for(const [hash,value] of cache)if(Date.now()-value.at>=120000||cache.size>32)cache.delete(hash);

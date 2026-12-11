@@ -7,7 +7,17 @@ import {unavailable,type UsageReport} from './usage';
 export const poolCredential=z.object({hostId:z.string().regex(/^[A-Za-z0-9_-]+$/),value:z.string().regex(/^[A-Za-z0-9_-]{43}$/)});
 // Called only after explicit local-pool consent in this installation.
 // It never reads OAuth account files, creates credentials or stores a token copy.
-export async function machinePoolAccess(bb:BbPluginApi){
+export async function machinePoolAccess(bb:BbPluginApi,scope?:{threadId:string|null;projectId:string|null}){
+ if(scope){
+  const plugins=await bb.sdk.plugins.list();
+  if(plugins.plugins.some(p=>p.id==='ruteza-account-router'&&p.enabled)){
+   const access=await bb.sdk.plugins.callRpc({pluginId:'ruteza-account-router',method:'modelRouterAccess',input:scope,outputSchema:z.object({url:z.string().url(),token:z.string().min(1)})});
+   const expected=new URL('/api/v1/plugins/ruteza-account-router/http/v1/responses',bb.server.loopbackBaseUrl);
+   if(access.url!==expected.href)throw Error('Неверный локальный маршрут Ruteza Account Router.');
+   return access;
+  }
+ }
+
  const config=await bb.sdk.system.config(),hostId=config.primaryHostId;
  if(!hostId||!/^[A-Za-z0-9_-]+$/.test(hostId))throw Error('Не назначен основной компьютер BB.');
  const base=new URL(bb.server.loopbackBaseUrl);
@@ -43,8 +53,8 @@ export async function readCompactResponse(response:Response,signal:AbortSignal){
   if(buffer.startsWith('data:'))data.push(buffer.slice(5).trimStart());const result=block();if(result)return result;throw Error('Соединение прервано до завершения оценки.');
  }finally{await reader.cancel().catch(()=>{});}
 }
-export async function compactEvaluate(bb:BbPluginApi,prompt:string,model:string,effort:string,affinity:string,signal:AbortSignal){
- const access=await machinePoolAccess(bb);if(signal.aborted)throw Error('Оценка отменена.');
+export async function compactEvaluate(bb:BbPluginApi,prompt:string,model:string,effort:string,affinity:string,signal:AbortSignal,scope?:{threadId:string|null;projectId:string|null}){
+ const access=await machinePoolAccess(bb,scope);if(signal.aborted)throw Error('Оценка отменена.');
  const response=await fetch(access.url,{method:'POST',redirect:'error',headers:{'Content-Type':'application/json','Accept':'text/event-stream','x-bb-account-pool-token':access.token},body:JSON.stringify(compactRequest(prompt,model,effort,affinity)),signal});
  return readCompactResponse(response,signal);
 }

@@ -42,11 +42,18 @@ export function registerMainRelay(bb:BbPluginApi,enabled:()=>Promise<boolean>){
  });
  const proxy=async(req:Request,path:string)=>{
   const base=new URL(bb.server.loopbackBaseUrl);if(!['127.0.0.1','[::1]','localhost'].includes(base.hostname))throw Error('Маршрут BB должен быть локальным.');
-  const headers=new Headers(req.headers);for(const name of ['host','content-length','connection','transfer-encoding','origin','x-ruteza-bb-thread'])headers.delete(name);
+  // Earlier launchers omit the pool header. Ruteza's per-thread bearer has
+  // a distinct format. Authentication is still performed by the destination.
+  const credential=req.headers.get('x-bb-account-pool-token') ??
+    req.headers.get('authorization')?.replace(/^Bearer /i,'') ?? '';
+  const scoped=/^thr_[a-zA-Z0-9_-]{1,120}\.[a-zA-Z0-9_-]{43}$/.test(credential);
+  const pool=req.headers.get('x-ruteza-bb-pool') ?? (scoped ? 'ruteza-account-router' : 'account-pool');
+  if(!['account-pool','ruteza-account-router'].includes(pool))return Response.json({error:'Unsupported account route'},{status:400});
+  const headers=new Headers(req.headers);for(const name of ['host','content-length','connection','transfer-encoding','origin','x-ruteza-bb-thread','x-ruteza-bb-pool'])headers.delete(name);
   let body:Uint8Array|ReadableStream<Uint8Array>|undefined;
   if(req.method!=='GET'){
    const read=await inspectableBody(req);body=read.body;const raw=read.raw,threadId=req.headers.get('x-ruteza-bb-thread');
-   if(raw&&threadId&&await eligible(threadId)){
+   if(path==='responses'&&raw&&threadId&&await eligible(threadId)){
     try{const parsed=JSON.parse(new TextDecoder().decode(raw)),input=Array.isArray(parsed.input)?parsed.input:[];const roles:MainReport['roles']={},itemTypes:Record<string,number>={};
      for(const item of input){const role=typeof item.role==='string'?item.role:'other';roles[role]??={items:0,chars:0};roles[role].items++;roles[role].chars+=JSON.stringify(item).length;const type=typeof item.type==='string'?item.type:'message';itemTypes[type]=(itemTypes[type]??0)+1;}
      const optimized=optimizeMainRequest(parsed);
@@ -57,13 +64,14 @@ export function registerMainRelay(bb:BbPluginApi,enabled:()=>Promise<boolean>){
     }catch{/* Unknown formats pass through unchanged; do not strip arbitrary content. */}
    }
   }
-  // Forward existing native authentication to the fixed, local pool. No credential file is read here.
+  // Forward existing native authentication to the assigned, allowlisted local pool. No credential file is read here.
   const options:RequestInit&{duplex?:'half'}={method:req.method,headers,body:body as BodyInit|undefined,redirect:'error',signal:req.signal};if(body instanceof ReadableStream)options.duplex='half';
-  const upstream=await fetch(new URL('/api/v1/plugins/account-pool/http/v1/'+path,base),options);
+  const upstream=await fetch(new URL('/api/v1/plugins/'+pool+'/http/v1/'+path,base),options);
   const out=new Headers(upstream.headers);for(const name of ['content-length','content-encoding','connection','transfer-encoding'])out.delete(name);
   return new Response(upstream.body,{status:upstream.status,headers:out});
  };
  bb.http.route('POST','/main/v1/responses',c=>proxy(c.req.raw,'responses'));
+ bb.http.route('POST','/main/v1/alpha/search',c=>proxy(c.req.raw,'alpha/search'));
  bb.http.route('GET','/main/v1/models',c=>proxy(c.req.raw,'models'));
  return {reports:()=>reports};
 }

@@ -45,7 +45,15 @@ export function completedResult(event:unknown){
  if(!output)throw Error('Пул не вернул текст решения.');return {output,usage:responseUsage(r.usage)};
 }
 export async function readCompactResponse(response:Response,signal:AbortSignal){
- if(!response.ok){await response.body?.cancel().catch(()=>{});throw Error('Локальный пул BB вернул HTTP '+response.status+'. Основной запрос не отправлен.');}
+ if(!response.ok){
+  const poolError=response.headers.get('x-ruteza-pool-error');
+  await response.body?.cancel().catch(()=>{});
+  if(poolError==='pool_no_connected_accounts')throw Error('Нет подключённых аккаунтов в пуле проекта. Войдите снова или подключите аккаунт в Ruteza Account Router. Черновик сохранён.');
+  if(poolError==='pool_rate_limited')throw Error('Доступные аккаунты пула достигли лимита. Проверьте лимиты в Ruteza Account Router. Черновик сохранён.');
+  if(response.status===429)throw Error('Нет доступных аккаунтов в пуле проекта. Проверьте вход и лимиты в Ruteza Account Router. Черновик сохранён.');
+  if(response.status===401 || response.status===403)throw Error('Не удалось подтвердить доступ к пулу. Проверьте подключение в Ruteza Account Router. Черновик сохранён.');
+  throw Error('Не удалось получить ответ от пула для выбора модели. Попробуйте ещё раз. Черновик сохранён.');
+ }
  if(!response.body)throw Error('Пул BB не передал ответ.');
  const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',data:string[]=[],size=0;
  function block(){if(!data.length)return null;const raw=data.join('\n');data=[];if(raw==='[DONE]')return null;let event;try{event=JSON.parse(raw);}catch{throw Error('Повреждён ответ оценщика.');}if(event?.type==='response.completed')return completedResult(event);if(['response.failed','response.incomplete','error'].includes(event?.type))throw Error('Оценка не завершена. Основной запрос не отправлен.');return null;}
